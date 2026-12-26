@@ -124,17 +124,16 @@ impl PauseEffect {
     /// Compute a combined performance score (0.0–2.0 scale).
     pub fn performance_score(&self) -> f64 {
         match self {
-            PauseEffect::Refreshed { quality_boost, speed_boost } => {
-                (quality_boost + speed_boost) / 2.0
-            }
+            PauseEffect::Refreshed {
+                quality_boost,
+                speed_boost,
+            } => (quality_boost + speed_boost) / 2.0,
             PauseEffect::Neutral => 1.0,
             PauseEffect::MomentumLoss { warmup_duration } => {
                 let secs = warmup_duration.as_secs_f64();
                 (1.0 - secs / 60.0).max(0.5)
             }
-            PauseEffect::Stale { staleness } => {
-                1.0 - *staleness
-            }
+            PauseEffect::Stale { staleness } => 1.0 - *staleness,
         }
     }
 
@@ -396,7 +395,8 @@ impl PauseDetector {
         if self.recent_events.len() < 2 {
             return None;
         }
-        let total: Duration = self.recent_events
+        let total: Duration = self
+            .recent_events
             .windows(2)
             .map(|w| {
                 let diff = w[1].1.duration_since(w[0].1);
@@ -531,9 +531,15 @@ mod tests {
 
     #[test]
     fn test_pause_reason_display() {
-        assert_eq!(format!("{}", PauseReason::WaitingForInput), "waiting for input");
+        assert_eq!(
+            format!("{}", PauseReason::WaitingForInput),
+            "waiting for input"
+        );
         assert_eq!(format!("{}", PauseReason::Processing), "processing");
-        assert_eq!(format!("{}", PauseReason::StrategicTiming), "strategic timing");
+        assert_eq!(
+            format!("{}", PauseReason::StrategicTiming),
+            "strategic timing"
+        );
         assert_eq!(format!("{}", PauseReason::SystemHealth), "system health");
     }
 
@@ -559,11 +565,20 @@ mod tests {
 
     #[test]
     fn test_resume_on_count() {
-        let cond = ResumeCondition::OnCountReached { current: 5, target: 10 };
+        let cond = ResumeCondition::OnCountReached {
+            current: 5,
+            target: 10,
+        };
         assert!(!cond.is_satisfied());
-        let cond2 = ResumeCondition::OnCountReached { current: 10, target: 10 };
+        let cond2 = ResumeCondition::OnCountReached {
+            current: 10,
+            target: 10,
+        };
         assert!(cond2.is_satisfied());
-        let cond3 = ResumeCondition::OnCountReached { current: 15, target: 10 };
+        let cond3 = ResumeCondition::OnCountReached {
+            current: 15,
+            target: 10,
+        };
         assert!(cond3.is_satisfied());
     }
 
@@ -621,7 +636,11 @@ mod tests {
 
     #[test]
     fn test_fermata_creation() {
-        let f = Fermata::new("pause-1", PauseReason::WaitingForInput, Duration::from_secs(5));
+        let f = Fermata::new(
+            "pause-1",
+            PauseReason::WaitingForInput,
+            Duration::from_secs(5),
+        );
         assert_eq!(f.id(), "pause-1");
         assert_eq!(f.reason(), PauseReason::WaitingForInput);
         assert!(!f.is_active());
@@ -653,11 +672,20 @@ mod tests {
     #[test]
     fn test_fermata_force_resume() {
         let mut f = Fermata::new("p1", PauseReason::Processing, Duration::from_secs(10))
-            .with_effect(PauseEffect::Refreshed { quality_boost: 1.3, speed_boost: 1.0 });
+            .with_effect(PauseEffect::Refreshed {
+                quality_boost: 1.3,
+                speed_boost: 1.0,
+            });
         f.start();
         let effect = f.force_resume();
         assert!(!f.is_active());
-        assert_eq!(effect, PauseEffect::Refreshed { quality_boost: 1.3, speed_boost: 1.0 });
+        assert_eq!(
+            effect,
+            PauseEffect::Refreshed {
+                quality_boost: 1.3,
+                speed_boost: 1.0
+            }
+        );
     }
 
     #[test]
@@ -669,8 +697,12 @@ mod tests {
 
     #[test]
     fn test_fermata_with_resume_condition() {
-        let f = Fermata::new("p1", PauseReason::WaitingForDependency, Duration::from_secs(0))
-            .with_resume_condition(ResumeCondition::OnDependencyReady("api".into()));
+        let f = Fermata::new(
+            "p1",
+            PauseReason::WaitingForDependency,
+            Duration::from_secs(0),
+        )
+        .with_resume_condition(ResumeCondition::OnDependencyReady("api".into()));
         match f.resume_condition() {
             ResumeCondition::OnDependencyReady(dep) => assert_eq!(dep, "api"),
             _ => panic!("Expected OnDependencyReady"),
@@ -679,8 +711,8 @@ mod tests {
 
     #[test]
     fn test_fermata_with_priority() {
-        let f = Fermata::new("p1", PauseReason::SystemHealth, Duration::from_secs(1))
-            .with_priority(10);
+        let f =
+            Fermata::new("p1", PauseReason::SystemHealth, Duration::from_secs(1)).with_priority(10);
         assert_eq!(f.priority(), 10);
     }
 
@@ -788,8 +820,8 @@ mod tests {
 
     #[test]
     fn test_breath_mark_ops_limit() {
-        let mut bm = BreathMark::new(Duration::from_secs(6000), Duration::from_secs(1))
-            .with_max_ops(5);
+        let mut bm =
+            BreathMark::new(Duration::from_secs(6000), Duration::from_secs(1)).with_max_ops(5);
         bm.take_breath(); // Reset
         for _ in 0..5 {
             bm.record_op();
@@ -815,8 +847,8 @@ mod tests {
 
     #[test]
     fn test_breath_mark_ops_reset() {
-        let mut bm = BreathMark::new(Duration::from_secs(6000), Duration::from_secs(1))
-            .with_max_ops(3);
+        let mut bm =
+            BreathMark::new(Duration::from_secs(6000), Duration::from_secs(1)).with_max_ops(3);
         bm.take_breath();
         bm.record_op();
         bm.record_op();
