@@ -37,9 +37,9 @@ for system health.
   (context degraded). Compute performance scores to decide if a pause was
   worth it.
 
-- **BreathMark** — Mandatory periodic pauses for system health, like a
-  musician's breath mark. Ensures the agent pauses at regular intervals or
-  after a certain number of operations, regardless of workload.
+- **BreathMark** — Periodic pauses for system health, like a musician's
+  breath mark. It tells you when a breath is due, by time or by operation
+  count. Your code does the pausing.
 
 ## When to Use This
 
@@ -74,6 +74,15 @@ if fermata.should_resume() {
     let effect = fermata.force_resume();
 }
 
+// Named events hold until you report them
+let db = ResumeCondition::OnDependencyReady("database".into());
+let mut wait = Fermata::new("db", PauseReason::WaitingForDependency, Duration::ZERO)
+    .with_resume_condition(db.clone());
+wait.start();
+assert!(!wait.should_resume());
+wait.signal(&db);
+assert!(wait.should_resume());
+
 // Set up mandatory breathing
 let mut breath = BreathMark::new(Duration::from_secs(60), Duration::from_secs(1))
     .with_max_ops(1000);
@@ -105,10 +114,13 @@ the cost and benefit of pausing.
 
 ### Breath Marks
 
-Every system needs to breathe. `BreathMark` ensures the agent takes periodic
-health pauses — either on a time interval or after a number of operations —
+Every system needs to breathe. `BreathMark` says when the agent is due a health
+pause — either on a time interval or after a number of operations —
 even when the agent is busy. Like a musician who must breathe regardless of
 the tempo, an agent must pause regardless of its workload.
+
+The crate has no timer or event loop: call `should_resume` when you want an
+answer. `max_hold` ends any pause, `Manual` ones too.
 
 ## License
 

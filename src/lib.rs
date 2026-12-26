@@ -122,19 +122,20 @@ pub enum PauseEffect {
 
 impl PauseEffect {
     /// Compute a combined performance score (0.0–2.0 scale).
+    ///
+    /// A NaN input gives NaN, which is never "positive".
     pub fn performance_score(&self) -> f64 {
         match self {
-            PauseEffect::Refreshed { quality_boost, speed_boost } => {
-                (quality_boost + speed_boost) / 2.0
-            }
+            PauseEffect::Refreshed {
+                quality_boost,
+                speed_boost,
+            } => ((quality_boost + speed_boost) / 2.0).clamp(0.0, 2.0),
             PauseEffect::Neutral => 1.0,
             PauseEffect::MomentumLoss { warmup_duration } => {
                 let secs = warmup_duration.as_secs_f64();
                 (1.0 - secs / 60.0).max(0.5)
             }
-            PauseEffect::Stale { staleness } => {
-                1.0 - *staleness
-            }
+            PauseEffect::Stale { staleness } => 1.0 - staleness.clamp(0.0, 1.0),
         }
     }
 
@@ -174,6 +175,8 @@ pub struct Fermata {
     active: bool,
     /// Metadata / context.
     metadata: HashMap<String, String>,
+    /// Whether the awaited event has been signalled since `start`.
+    signalled: bool,
 }
 
 impl Fermata {
@@ -190,6 +193,7 @@ impl Fermata {
             started_at: None,
             active: false,
             metadata: HashMap::new(),
+            signalled: false,
         }
     }
 
@@ -203,7 +207,8 @@ impl Fermata {
         Self::new(id, reason, Duration::from_secs(30))
     }
 
-    /// Set the maximum hold duration.
+    /// Set the maximum hold duration. Once it passes, the pause is over,
+    /// whatever the minimum hold or resume condition say.
     pub fn with_max_hold(mut self, max: Duration) -> Self {
         self.max_hold = Some(max);
         self
@@ -237,6 +242,41 @@ impl Fermata {
     pub fn start(&mut self) {
         self.started_at = Some(Instant::now());
         self.active = true;
+        self.signalled = false;
+    }
+
+    /// Report that something happened.
+    ///
+    /// Returns `true` if the pause is active and was waiting for `event`:
+    /// `OnInput`, or the same name in `WhenConditionMet` or
+    /// `OnDependencyReady`. `OnCountReached` with the same target replaces
+    /// the current count. Anything else changes nothing and returns `false`.
+    /// The minimum hold still applies.
+    pub fn signal(&mut self, event: &ResumeCondition) -> bool {
+        use ResumeCondition::*;
+        if !self.active {
+            return false;
+        }
+        match (&mut self.resume_condition, event) {
+            (
+                OnCountReached { current, target },
+                OnCountReached {
+                    current: c,
+                    target: t,
+                },
+            ) if target == t => {
+                *current = *c;
+                true
+            }
+            (want, got)
+                if want == got
+                    && matches!(want, OnInput | WhenConditionMet(_) | OnDependencyReady(_)) =>
+            {
+                self.signalled = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Check if the pause should be over.
@@ -250,16 +290,12 @@ impl Fermata {
         };
         let elapsed = start.elapsed();
 
-        // Check minimum hold
+        // The maximum hold is a ceiling, even below the minimum.
+        if self.max_hold.is_some_and(|max| elapsed >= max) {
+            return true;
+        }
         if elapsed < self.min_hold {
             return false;
-        }
-
-        // Check maximum hold
-        if let Some(max) = self.max_hold {
-            if elapsed >= max {
-                return true;
-            }
         }
 
         // Check resume condition
@@ -268,14 +304,17 @@ impl Fermata {
             ResumeCondition::Immediate => true,
             ResumeCondition::Manual => false,
             ResumeCondition::OnCountReached { current, target } => current >= target,
-            _ => elapsed >= self.min_hold, // default: resume after min_hold
+            // Named events hold until `signal` reports them.
+            ResumeCondition::OnInput
+            | ResumeCondition::WhenConditionMet(_)
+            | ResumeCondition::OnDependencyReady(_) => self.signalled,
         }
     }
 
     /// Force resume the pause.
     pub fn force_resume(&mut self) -> PauseEffect {
         self.active = false;
-        self.effect.clone()
+        self.effect
     }
 
     /// Get elapsed time since pause started.
@@ -396,12 +435,10 @@ impl PauseDetector {
         if self.recent_events.len() < 2 {
             return None;
         }
-        let total: Duration = self.recent_events
+        let total: Duration = self
+            .recent_events
             .windows(2)
-            .map(|w| {
-                let diff = w[1].1.duration_since(w[0].1);
-                w[1].1 - w[0].1
-            })
+            .map(|w| w[1].1.duration_since(w[0].1))
             .fold(Duration::ZERO, |acc, d| acc + d);
         let count = self.recent_events.len() - 1;
         Some(total / count as u32)
@@ -531,9 +568,15 @@ mod tests {
 
     #[test]
     fn test_pause_reason_display() {
-        assert_eq!(format!("{}", PauseReason::WaitingForInput), "waiting for input");
+        assert_eq!(
+            format!("{}", PauseReason::WaitingForInput),
+            "waiting for input"
+        );
         assert_eq!(format!("{}", PauseReason::Processing), "processing");
-        assert_eq!(format!("{}", PauseReason::StrategicTiming), "strategic timing");
+        assert_eq!(
+            format!("{}", PauseReason::StrategicTiming),
+            "strategic timing"
+        );
         assert_eq!(format!("{}", PauseReason::SystemHealth), "system health");
     }
 
@@ -559,11 +602,20 @@ mod tests {
 
     #[test]
     fn test_resume_on_count() {
-        let cond = ResumeCondition::OnCountReached { current: 5, target: 10 };
+        let cond = ResumeCondition::OnCountReached {
+            current: 5,
+            target: 10,
+        };
         assert!(!cond.is_satisfied());
-        let cond2 = ResumeCondition::OnCountReached { current: 10, target: 10 };
+        let cond2 = ResumeCondition::OnCountReached {
+            current: 10,
+            target: 10,
+        };
         assert!(cond2.is_satisfied());
-        let cond3 = ResumeCondition::OnCountReached { current: 15, target: 10 };
+        let cond3 = ResumeCondition::OnCountReached {
+            current: 15,
+            target: 10,
+        };
         assert!(cond3.is_satisfied());
     }
 
@@ -621,7 +673,11 @@ mod tests {
 
     #[test]
     fn test_fermata_creation() {
-        let f = Fermata::new("pause-1", PauseReason::WaitingForInput, Duration::from_secs(5));
+        let f = Fermata::new(
+            "pause-1",
+            PauseReason::WaitingForInput,
+            Duration::from_secs(5),
+        );
         assert_eq!(f.id(), "pause-1");
         assert_eq!(f.reason(), PauseReason::WaitingForInput);
         assert!(!f.is_active());
@@ -653,11 +709,20 @@ mod tests {
     #[test]
     fn test_fermata_force_resume() {
         let mut f = Fermata::new("p1", PauseReason::Processing, Duration::from_secs(10))
-            .with_effect(PauseEffect::Refreshed { quality_boost: 1.3, speed_boost: 1.0 });
+            .with_effect(PauseEffect::Refreshed {
+                quality_boost: 1.3,
+                speed_boost: 1.0,
+            });
         f.start();
         let effect = f.force_resume();
         assert!(!f.is_active());
-        assert_eq!(effect, PauseEffect::Refreshed { quality_boost: 1.3, speed_boost: 1.0 });
+        assert_eq!(
+            effect,
+            PauseEffect::Refreshed {
+                quality_boost: 1.3,
+                speed_boost: 1.0
+            }
+        );
     }
 
     #[test]
@@ -669,8 +734,12 @@ mod tests {
 
     #[test]
     fn test_fermata_with_resume_condition() {
-        let f = Fermata::new("p1", PauseReason::WaitingForDependency, Duration::from_secs(0))
-            .with_resume_condition(ResumeCondition::OnDependencyReady("api".into()));
+        let f = Fermata::new(
+            "p1",
+            PauseReason::WaitingForDependency,
+            Duration::from_secs(0),
+        )
+        .with_resume_condition(ResumeCondition::OnDependencyReady("api".into()));
         match f.resume_condition() {
             ResumeCondition::OnDependencyReady(dep) => assert_eq!(dep, "api"),
             _ => panic!("Expected OnDependencyReady"),
@@ -679,8 +748,8 @@ mod tests {
 
     #[test]
     fn test_fermata_with_priority() {
-        let f = Fermata::new("p1", PauseReason::SystemHealth, Duration::from_secs(1))
-            .with_priority(10);
+        let f =
+            Fermata::new("p1", PauseReason::SystemHealth, Duration::from_secs(1)).with_priority(10);
         assert_eq!(f.priority(), 10);
     }
 
@@ -713,6 +782,50 @@ mod tests {
     fn test_fermata_not_started_resumes() {
         let f = Fermata::new("p1", PauseReason::Processing, Duration::from_secs(100));
         assert!(f.should_resume()); // not active = can resume
+    }
+
+    #[test]
+    fn named_conditions_are_waited_for() {
+        for c in [
+            ResumeCondition::OnInput,
+            ResumeCondition::OnDependencyReady("db".into()),
+            ResumeCondition::WhenConditionMet("ready".into()),
+        ] {
+            let mut f = Fermata::new("p", PauseReason::WaitingForInput, Duration::ZERO)
+                .with_resume_condition(c.clone());
+            f.start();
+            assert!(!f.should_resume(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn signal_releases_only_the_awaited_event() {
+        let db = ResumeCondition::OnDependencyReady("db".into());
+        let mut f = Fermata::new("p", PauseReason::WaitingForDependency, Duration::ZERO)
+            .with_resume_condition(db.clone());
+        assert!(!f.signal(&db));
+        f.start();
+        assert!(!f.signal(&ResumeCondition::OnDependencyReady("api".into())));
+        assert!(!f.signal(&ResumeCondition::OnInput));
+        assert!(!f.should_resume());
+        assert!(f.signal(&db));
+        assert!(f.should_resume());
+        f.start();
+        assert!(!f.should_resume());
+    }
+
+    #[test]
+    fn max_hold_below_min_hold_is_honoured() {
+        let mut f = Fermata::new("p", PauseReason::Processing, Duration::from_secs(3600))
+            .with_max_hold(Duration::ZERO);
+        f.start();
+        assert!(f.should_resume());
+    }
+
+    #[test]
+    fn score_stays_on_its_scale() {
+        let s = PauseEffect::Stale { staleness: 3.0 }.performance_score();
+        assert_eq!(s, 0.0);
     }
 
     // --- PauseDetector tests ---
@@ -788,8 +901,8 @@ mod tests {
 
     #[test]
     fn test_breath_mark_ops_limit() {
-        let mut bm = BreathMark::new(Duration::from_secs(6000), Duration::from_secs(1))
-            .with_max_ops(5);
+        let mut bm =
+            BreathMark::new(Duration::from_secs(6000), Duration::from_secs(1)).with_max_ops(5);
         bm.take_breath(); // Reset
         for _ in 0..5 {
             bm.record_op();
@@ -815,8 +928,8 @@ mod tests {
 
     #[test]
     fn test_breath_mark_ops_reset() {
-        let mut bm = BreathMark::new(Duration::from_secs(6000), Duration::from_secs(1))
-            .with_max_ops(3);
+        let mut bm =
+            BreathMark::new(Duration::from_secs(6000), Duration::from_secs(1)).with_max_ops(3);
         bm.take_breath();
         bm.record_op();
         bm.record_op();
@@ -825,3 +938,7 @@ mod tests {
         assert_eq!(bm.ops_since_breath(), 0);
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
